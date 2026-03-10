@@ -1,0 +1,186 @@
+#!/bin/bash
+
+# Unified package manager TUI for Omarchy.
+# One view for all packages (official + AUR). Select to install or remove.
+# - ✓  = installed    → selecting it will REMOVE it
+# - ○  = available    → selecting it will INSTALL it
+# - Tab to multi-select, alt-p to toggle preview, alt-r to toggle AUR
+
+set -euo pipefail
+
+show_done() {
+  echo
+  if command -v gum >/dev/null 2>&1; then
+    gum spin --spinner "globe" --title "Done! Press any key to close..." -- bash -c 'read -n 1 -s'
+  else
+    echo "Done."
+  fi
+}
+
+# ── Build annotated package list ──────────────────────────────────────────────
+
+_tmpinst=$(mktemp)
+_tmplist_aur=$(mktemp)
+_tmplist_off=$(mktemp)
+trap 'rm -f "$_tmpinst" "$_tmplist_aur" "$_tmplist_off"' EXIT
+
+pacman -Qq 2>/dev/null | sort > "$_tmpinst"
+
+build_list() {
+  awk '
+    NR==FNR { inst[$1]=1; next }
+    { printf "%s %s\n", ($1 in inst ? "✓" : "○"), $1 }
+  ' "$_tmpinst" - > "$1"
+}
+
+yay -Slq 2>/dev/null | sort -u | build_list "$_tmplist_aur"
+pacman -Slq 2>/dev/null | sort -u | build_list "$_tmplist_off"
+
+# ── fzf TUI (loop to support AUR toggle with full UI refresh) ────────────────
+
+aur_on=true     # AUR enabled by default
+_filter=all     # all | installed | available
+
+while true; do
+  # ── Source list based on AUR toggle ──
+  if $aur_on; then
+    _src="$_tmplist_aur"
+    _aur_tag='⟐ AUR'
+  else
+    _src="$_tmplist_off"
+    _aur_tag='⊟ Official Packages'
+  fi
+
+  # ── Filter + UI theme based on view ──
+  case "$_filter" in
+    installed)
+      _active=$(grep '^✓' "$_src")
+      _border=" cerberus-package-manager  $_aur_tag  ✓ Installed "
+      _prompt='Search Installed › '
+      _accent='pointer:yellow,marker:yellow,border:yellow,label:yellow,header:8'
+      ;;
+    available)
+      _active=$(grep '^○' "$_src")
+      _border=" cerberus-package-manager  $_aur_tag  ○ Available "
+      _prompt='Search Available › '
+      if $aur_on; then
+        _accent='pointer:red,marker:red,border:red,label:red,header:8'
+      else
+        _accent='pointer:blue,marker:blue,border:blue,label:blue,header:8'
+      fi
+      ;;
+    *)
+      _active=$(cat "$_src")
+      _border=" cerberus-package-manager  $_aur_tag "
+      if $aur_on; then
+        _prompt='Search AUR + Official Packages › '
+        _accent='pointer:red,marker:red,border:red,label:red,header:8'
+      else
+        _prompt='Search Official Packages › '
+        _accent='pointer:blue,marker:blue,border:blue,label:blue,header:8'
+      fi
+      ;;
+  esac
+
+  fzf_args=(
+    --multi
+    --layout=reverse
+    --border=rounded
+    --border-label="$_border"
+    --border-label-pos=top
+    --prompt="$_prompt"
+    --header='  ✓ installed  |  ○ available  |  alt-r: toggle AUR '
+    --preview 'yay -Si {2} 2>/dev/null || yay -Qi {2} 2>/dev/null'
+    --preview-label=' alt-a: all  alt-i: installed  tab: multi-select  ctrl-u: update'
+    --preview-label-pos='bottom'
+    --preview-window 'down:55%:wrap'
+    --bind 'change:first'
+    --bind 'alt-p:toggle-preview'
+    --bind 'alt-d:preview-half-page-down,alt-u:preview-half-page-up'
+    --bind 'alt-k:preview-up,alt-j:preview-down'
+    --bind 'alt-b:change-preview:yay -Gpa {2} 2>/dev/null | tail -n +5'
+    --bind 'alt-B:change-preview:yay -Si {2} 2>/dev/null'
+    --bind 'alt-i:become(echo __FILTER_INSTALLED__)'
+    --bind 'alt-r:become(echo __TOGGLE_AUR__)'
+    --bind 'alt-a:become(echo __FILTER_ALL__)'
+    --bind 'ctrl-u:become(echo __UPDATE__)'
+    --color "$_accent"
+  )
+
+  selections=$(echo "$_active" | fzf "${fzf_args[@]}") || exit 0
+
+  [[ -z "$selections" ]] && exit 0
+
+  # Handle control signals — toggle state and re-launch
+  case "$selections" in
+    __TOGGLE_AUR__)  if $aur_on; then aur_on=false; else aur_on=true; fi; continue ;;
+    __FILTER_INSTALLED__) _filter=installed; continue ;;
+    __FILTER_ALL__)       _filter=all;       continue ;;
+  esac
+
+  break  # real selection — proceed to install/remove
+done
+
+# ── System-wide update shortcut ──────────────────────────────────────────────
+
+if [[ "$selections" == "__UPDATE__" ]]; then
+  echo -e "\033[34m▸ Running full system update (yay -Syu)...\033[0m"
+  yay -Syu --noconfirm
+  show_done
+  exit 0
+fi
+
+# ── Sort selections into install / remove buckets ────────────────────────────
+
+to_install=""
+to_remove=""
+
+while IFS= read -r line; do
+  marker="${line%% *}"
+  pkg="${line#* }"
+  if [[ "$marker" == "✓" ]]; then
+    to_remove+="$pkg"$'\n'
+  else
+    to_install+="$pkg"$'\n'
+  fi
+done <<< "$selections"
+
+# Trim trailing newlines
+to_install="${to_install%$'\n'}"
+to_remove="${to_remove%$'\n'}"
+
+# ── Confirm and execute ──────────────────────────────────────────────────────
+
+if [[ -z "$to_install" && -z "$to_remove" ]]; then
+  exit 0
+fi
+
+if [[ -n "$to_install" ]]; then
+  count=$(echo "$to_install" | wc -l)
+  echo -e "\033[32m▸ Installing ($count):\033[0m"
+  echo "$to_install" | sed 's/^/  /'
+fi
+
+if [[ -n "$to_remove" ]]; then
+  count=$(echo "$to_remove" | wc -l)
+  echo -e "\033[31m▸ Removing ($count):\033[0m"
+  echo "$to_remove" | sed 's/^/  /'
+fi
+
+echo ""
+read -rp "Proceed? [Y/n] " confirm
+[[ "$confirm" =~ ^[Nn] ]] && exit 0
+
+# Install selected available packages
+if [[ -n "$to_install" ]]; then
+  echo "$to_install" | tr '\n' ' ' | xargs yay -S --needed --noconfirm
+fi
+
+# Remove selected installed packages
+if [[ -n "$to_remove" ]]; then
+  echo "$to_remove" | tr '\n' ' ' | xargs sudo pacman -Rns --noconfirm
+fi
+
+sudo updatedb 2>/dev/null || true
+show_done
+
